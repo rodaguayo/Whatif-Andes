@@ -6,8 +6,9 @@ neuralhydrology under ``<pipeline>/lstm/data``:
 
 - ``attributes/basin_attributes.csv``: static attributes indexed by ``gauge_id``
 - ``time_series/<basin_id>.nc``: one netCDF per basin with the observed
-  discharge (``q_mm``), the ERA5 forcings and the OGGM glacier melt series
-  (historical + one series per what-if scenario).
+  discharge (``q_mm``), the ERA5 forcings, the OGGM glacier melt and on-glacier
+  snowfall series (historical + one series per what-if scenario) and ``prcp_net``,
+  the precipitation input of the conceptual model.
 
 The entry point is :func:`prepare_lstm_inputs`, which chains the individual
 steps and is meant to be called before the model runs.
@@ -22,7 +23,10 @@ from tqdm import tqdm
 
 # Default forcing variables and file naming templates
 CLIMATE_VARS = ["tasmax", "tasmin", "tas", "ep", "prcp"]
-ANDEANGC_CLIMATE = "climate/historical/AndeanGC_{var}_ERA5.parquet"
+# AndeanGC v1.2.1 precipitation is ERA5 x CHELSA V2.1 (suffix ERA5CHELSA), the same grid as
+# config.yml:climate.prcp_file used for the target basins; the other variables are raw ERA5
+ANDEANGC_CLIMATE = "climate/historical/AndeanGC_{var}_{source}.parquet"
+ANDEANGC_SOURCE = {"prcp": "ERA5CHELSA"}
 HYDROATLAS_CLIMATE = "data/climate/HydroAtlas_{var}_ERA5.parquet"
 HYDROATLAS_BASINS = "data/hydro/basins_hydroATLAS_lev08.gpkg"
 GLACIER_DIR = "data/glacier"
@@ -61,8 +65,10 @@ def build_attributes(cfg, output_dir=None):
     """
     Combine the AndeanGC and HydroATLAS static attributes.
 
-    Glacier volume is normalised by basin area and columns with missing values
-    are dropped, since neuralhydrology cannot handle NaNs in the attributes.
+    The AndeanGC precipitation attributes (``*_ERA5CHELSA``) are renamed ``*_ERA5``, the names of
+    the same attributes of the target basins (``src.utils.climate_attributes``, computed from
+    the same corrected precipitation). Glacier volume is normalised by basin area and
+    columns with missing values are dropped, since neuralhydrology cannot handle NaNs in the attributes.
 
     Parameters
     ----------
@@ -79,6 +85,7 @@ def build_attributes(cfg, output_dir=None):
         HydroATLAS target basins).
     """
     metadata_ggc = pd.read_csv(Path(cfg["dir"]["andeangc"]) / "AndeanGC_metadata.csv", index_col=0)
+    metadata_ggc = metadata_ggc.rename(columns=lambda c: c.replace("_ERA5CHELSA", "_ERA5"))
     metadata_all = gpd.read_file(HYDROATLAS_BASINS).drop(columns=["geometry"]).set_index("gauge_id")
     metadata = pd.concat([metadata_ggc, metadata_all])
 
@@ -125,6 +132,9 @@ def add_climate_forcing(data, cfg, metadata, variables=None):
     """
     Merge the ERA5 forcings (AndeanGC + HydroATLAS basins) into *data*.
 
+    AndeanGC series come from the AndeanGC release (:data:`ANDEANGC_CLIMATE`); its
+    precipitation is CHELSA-corrected, as for the HydroATLAS basins.
+
     Parameters
     ----------
     data : xr.DataArray or xr.Dataset
@@ -144,7 +154,9 @@ def add_climate_forcing(data, cfg, metadata, variables=None):
     variables = CLIMATE_VARS if variables is None else variables
 
     for var in tqdm(variables):
-        climate_gcc = pd.read_parquet(Path(cfg["dir"]["andeangc"]) / ANDEANGC_CLIMATE.format(var=var))
+        source = ANDEANGC_SOURCE.get(var, "ERA5")
+        climate_gcc = pd.read_parquet(Path(cfg["dir"]["andeangc"])
+                                      / ANDEANGC_CLIMATE.format(var=var, source=source))
         climate_all = pd.read_parquet(HYDROATLAS_CLIMATE.format(var=var))
         climate = pd.concat([climate_gcc, climate_all], axis=1)
 
@@ -164,11 +176,11 @@ def add_climate_forcing(data, cfg, metadata, variables=None):
 
 def add_glacier_melt(data, metadata, glacier_dir=GLACIER_DIR, pattern=GLACIER_PATTERN):
     """
-    Merge the OGGM glacier melt series (historical + what-if) into *data*.
+    Merge the OGGM glacier melt and on-glacier snowfall series (historical + what-if) into *data*.
 
-    Each ``run_output_*.nc`` file becomes a variable named ``gmelt_*``.  Basins
-    without glaciers are filled with zeros so every basin file has the same
-    variables.
+    Each ``run_output_*.nc`` file becomes two variables, ``gmelt_*`` (snow + ice melt on the
+    glacier) and ``gsnow_*`` (snowfall on the glacier).  Basins without glaciers are filled
+    with zeros so every basin file has the same variables.
 
     Parameters
     ----------
@@ -184,21 +196,47 @@ def add_glacier_melt(data, metadata, glacier_dir=GLACIER_DIR, pattern=GLACIER_PA
     Returns
     -------
     xr.Dataset
-        *data* with one ``gmelt_*`` variable per matched file.
+        *data* with one ``gmelt_*`` and one ``gsnow_*`` variable per matched file.
     """
     area = xr.DataArray(metadata.basin_area.values, coords={"gauge_id": metadata.index}, dims="gauge_id")
 
     for path in tqdm(sorted(Path(glacier_dir).glob(pattern))):
-        name = path.name.replace("run_output_", "gmelt_").replace(".nc", "")
+        run = path.name.replace("run_output_", "").replace(".nc", "")
+        ds = xr.open_dataset(path)
+        if "glacier_snow" not in ds:
+            raise KeyError(f"{path} has no 'glacier_snow'; rerun the basin aggregation in "
+                           "postprocessing/glacier_modelling_outputs.ipynb")
 
-        q_glacier = xr.open_dataset(path).glacier_melt
-        q_glacier = q_glacier.reindex(gauge_id=metadata.index, fill_value=0)
-        q_glacier = (q_glacier * _M3S_TO_MMD) / (area * _KM2_TO_M2)
-        q_glacier = q_glacier.rename({"gauge_id": "basin_id"}).rename(name)
-
-        data = xr.merge([data, q_glacier], join="outer")
+        for var, prefix in [("glacier_melt", "gmelt"), ("glacier_snow", "gsnow")]:
+            q_glacier = ds[var].reindex(gauge_id=metadata.index, fill_value=0)
+            q_glacier = (q_glacier * _M3S_TO_MMD) / (area * _KM2_TO_M2)
+            q_glacier = q_glacier.rename({"gauge_id": "basin_id"}).rename(f"{prefix}_{run}")
+            data = xr.merge([data, q_glacier], join="outer")
 
     return data
+
+
+def net_precipitation(prcp, gsnow):
+    """
+    Precipitation input of the conceptual model: basin precipitation minus on-glacier snowfall.
+
+    Glacier melt (``gmelt_*``) is the snow and ice melt on the glacier, so the snow that falls
+    on the glacier already reaches the conceptual model through the glacier store. Removing
+    it from the precipitation avoids counting it twice. The LSTM keeps the full ``prcp``.
+
+    Parameters
+    ----------
+    prcp : xr.DataArray
+        Basin precipitation (mm/d).
+    gsnow : xr.DataArray
+        On-glacier snowfall of the same glacier run (mm/d); missing values count as zero.
+
+    Returns
+    -------
+    xr.DataArray
+        ``prcp - gsnow`` clipped at zero, named ``prcp_net``.
+    """
+    return (prcp - gsnow.fillna(0)).clip(min=0).rename("prcp_net")
 
 
 def write_basin_files(data, output_dir):
@@ -235,8 +273,9 @@ def prepare_lstm_inputs(cfg, variables=None, write=True):
 
     Chains :func:`build_attributes`, :func:`build_streamflow`,
     :func:`add_climate_forcing`, :func:`add_glacier_melt` and
-    :func:`write_basin_files`.  Rerunning it also restores the per-basin files
-    after the what-if runs, which overwrite ``gmelt_historical`` in place.
+    :func:`write_basin_files`, and adds ``prcp_net`` (see :func:`net_precipitation`).
+    Rerunning it also restores the per-basin files after the what-if runs, which
+    overwrite ``gmelt_historical`` and ``prcp_net`` in place.
 
     Parameters
     ----------
@@ -259,6 +298,7 @@ def prepare_lstm_inputs(cfg, variables=None, write=True):
     data = build_streamflow(cfg, metadata)
     data = add_climate_forcing(data, cfg, metadata, variables=variables)
     data = add_glacier_melt(data, metadata)
+    data["prcp_net"] = net_precipitation(data["prcp"], data["gsnow_historical"])
 
     if write:
         write_basin_files(data, output_dir)
