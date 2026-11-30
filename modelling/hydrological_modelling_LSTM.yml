@@ -10,20 +10,20 @@ metrics:
   - KGE
   - Pearson-r
   - Beta-KGE
+  - Gamma-KGE
   - Alpha-NSE
 optimizer: AdamW
 seed: 123
 loss: nse
-epochs: 20
+epochs: 10
 
 # hyperparameters
-batch_size: 2048
+batch_size: 512
 hidden_size: 64
 learning_rate:
   0: 0.001
-  10: 0.0005
-  16: 0.0001
-output_dropout: 0.4 # inert: HybridModel never instantiates nn.Dropout, only cudalstm/ealstm/... do
+  5: 0.0005
+  8: 0.0001
 initial_forget_bias: 3
 seq_length: 270
 
@@ -36,16 +36,19 @@ static_attributes:
   - basin_cenlat
   - basin_cenlon
   - basin_area
-  - slope_mean
+  - elev_mean
   - elev_std
-  - shrubs_veg_cover
+  - slope_mean
+  - aspect_east
   - forest_cover
+  - shrubs_veg_cover
   - herbaceous_veg_cover
-  - glacier_cover_RGI60
+  - water_cover
   - prcp_mean_ERA5
   - prcp_pci_ERA5
+  - low_prec_freq_ERA5
   - pet_mean_ERA5
-  - solid_prcp_ERA5
+  - et_mean_GLEAM
   - frac_snow_ERA5
 target_variables:
   - q_mm
@@ -56,7 +59,7 @@ clip_targets_to_zero:
 model: hybrid_model
 conceptual_model: SHM_glacier_snow_routing
 custom_normalization:
-  prcp_copy1:
+  prcp_net_copy1:
     centering:
     scaling:
   ep_copy1:
@@ -75,13 +78,13 @@ custom_normalization:
     centering:
     scaling:
 duplicate_features:
-  - prcp
+  - prcp_net
   - ep
   - tasmin
   - tasmax
   - gmelt_historical
 dynamic_conceptual_inputs:
-  - prcp_copy1
+  - prcp_net_copy1
   - ep_copy1
   - tasmin_copy1
   - tasmax_copy1
