@@ -138,13 +138,16 @@ def find_droughts(xarray_data, threshold_quantile=0.1, suffix="", threshold_df=N
     df = pd.DataFrame(results).set_index('gauge_id')
     return df
 
-def drought_area_timeseries(xarray_data, metadata, threshold_quantile=0.1, threshold_df=None, pooling_window=None, min_duration=None, seasonal_threshold=False):
+def drought_area_timeseries(xarray_data, metadata, groups, threshold_quantile=0.1, threshold_df=None, pooling_window=None, min_duration=None, seasonal_threshold=False):
     """
-    Returns a time series of total area affected by droughts.
-    
+    Returns time series of total area affected by droughts, summed over groups of basins.
+
     Parameters:
     - xarray_data: xarray DataArray with dimensions ("date", "gauge_id")
     - metadata: DataFrame with basin_area indexed by gauge_id
+    - groups: dict {name: pd.Series}. Each Series maps gauge_id to a group label (e.g. the
+              subregion from src.utils.assign_region, or the band from src.utils.lat_band).
+              The drought masks are computed once and summed for every grouping.
     - threshold_quantile: quantile used for threshold (e.g., 0.1 for Q90)
     - threshold_df: optional xarray DataArray used to calculate thresholds
                    (if None, uses xarray_data)
@@ -155,7 +158,8 @@ def drought_area_timeseries(xarray_data, metadata, threshold_quantile=0.1, thres
     - seasonal_threshold: bool. If True, a daily variable threshold is used.
     
     Returns:
-    - DataFrame with dates as index and latitude as columns, containing drought areas
+    - dict {name: DataFrame}, with dates as index and group labels as columns, containing
+      drought areas (km2). Basins without a label are left out.
     """
     if threshold_df is None:
         threshold_df = xarray_data
@@ -176,36 +180,19 @@ def drought_area_timeseries(xarray_data, metadata, threshold_quantile=0.1, thres
         
     is_drought_df = pd.DataFrame(drought_masks)
     is_drought_df.index.name = 'date'
-    
-    # Convert to DataFrame for easier manipulation
-    drought_df = is_drought_df.reset_index().melt(
-        id_vars='date', 
-        var_name='gauge_id', 
-        value_name='is_drought'
-    )
-    
-    # Add metadata
-    drought_df = drought_df.merge(
-        metadata[['basin_area', 'basin_cenlat']], 
-        left_on='gauge_id', 
-        right_index=True
-    )
-    
-    # Filter only drought days and calculate area
-    drought_df = drought_df[drought_df['is_drought']]
-    drought_df['lat'] = drought_df['basin_cenlat'].astype(int)
-    
-    # Pivot to time series format
-    ts = drought_df.pivot_table(
-        index='date', 
-        columns='lat', 
-        values='basin_area', 
-        aggfunc='sum',
-        fill_value=0
-    ).astype(int)
-    
+
+    # area in drought per basin and day (km2)
+    area = metadata['basin_area'].reindex(is_drought_df.columns)
+    area_df = is_drought_df.astype(float).mul(area, axis=1)
+
     # Reindex to include all dates with zero fill
     full_date_range = pd.date_range(start=xarray_data.date.min().values, end=xarray_data.date.max().values, freq='D')
-    ts = ts.reindex(full_date_range, fill_value=0)
-    
-    return ts
+
+    out = {}
+    for name, labels in groups.items():
+        labels = labels.reindex(area_df.columns)
+        ts = area_df.T.groupby(labels).sum().T.round().astype(int)  # NaN labels are dropped
+        ts.index.name = 'date'
+        out[name] = ts.reindex(full_date_range, fill_value=0).rename_axis('date')
+
+    return out

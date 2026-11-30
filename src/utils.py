@@ -508,3 +508,24 @@ def assign_region(lat, regions):
         if south <= lat <= north:
             return region
     return None
+
+
+def lat_band(lat):
+    """
+    1° latitude band of a basin, labeled by its nearest whole degree.
+
+    Band ``c`` holds the centroid latitudes in ``[c - 0.5, c + 0.5)``. Use it for every
+    latitudinal aggregation so that all figures bin basins the same way. Subregions are never
+    built from bands: assign them per basin with :func:`assign_region`.
+
+    Parameters
+    ----------
+    lat : float or pd.Series
+        Centroid latitude(s) in degrees.
+
+    Returns
+    -------
+    int or pd.Series
+        The band label(s).
+    """
+    return lat.round(0).astype(int) if hasattr(lat, "astype") else int(round(lat))
