@@ -6,6 +6,9 @@ including climate data preparation, hydrological variable calculations, and
 basin-level aggregation.
 """
 
+import gc
+import os
+
 import pandas as pd
 import numpy as np
 import geopandas as gpd
@@ -289,3 +292,37 @@ def aggregate_data_by_basin(oggm_ts, basin_lookup):
     result = xr.concat(basin_list, dim='gauge_id')
     result = result.rename({'datetime': 'date'})
     return result
+
+
+# Run bookkeeping for modelling/glacier_modelling_OGGM.ipynb. OGGM is imported inside the
+# functions: this module is also imported in the pixi env, which has no OGGM.
+
+def run_done(name):
+    """True if the compiled output <working_dir>/run_output_<name>.nc exists and is readable.
+    A file left half-written by a crash is deleted, so the run is repeated."""
+    from oggm import cfg
+
+    path = cfg.PATHS['working_dir'] + "run_output_" + name + ".nc"
+    if not os.path.exists(path):
+        return False
+    try:
+        with xr.open_dataset(path) as ds:
+            ds.volume.isel(time=-1).load()
+        return True
+    except Exception:
+        os.remove(path)
+        return False
+
+
+def in_rounds(items, n_rounds=3):
+    """Split items into n_rounds consecutive chunks."""
+    size = -(-len(items) // n_rounds)
+    return [items[i:i + size] for i in range(0, len(items), size)]
+
+
+def release_memory():
+    """Restart the worker processes: their memory grows across runs until the OS kills them."""
+    from oggm import workflow
+
+    workflow.init_mp_pool(reset=True)
+    gc.collect()
